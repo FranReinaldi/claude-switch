@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# claude-switch — cambia la cuenta de Claude en Cursor y VSCode (extensión Claude Code) y en la app de Claude.
+#
+#   claude-switch status
+#   claude-switch save    cursor|vscode|desktop [email]   guarda la sesión actual como perfil
+#   claude-switch use     cursor|vscode|desktop <email>   cambia a un perfil guardado (guarda antes la actual)
+#   claude-switch new     cursor|vscode|desktop           deja la app deslogueada (sin revocar) para entrar con otra cuenta
+#   claude-switch list
+#
+# Perfiles: ~/.claude-accounts/<email>/  ·  tokens: Keychain, servicios "claude-switch" (Cursor) y "claude-switch-vscode"
+# Config opcional: ~/.claude-accounts/config  (ej.: CLAUDE_SWITCH_CURSOR_DIR="$HOME/.claude-cursor")
+set -euo pipefail
+
+STORE="$HOME/.claude-accounts"
+# shellcheck source=/dev/null
+[ -f "$STORE/config" ] && . "$STORE/config"
+# --- IDEs (extensión Claude Code). Cursor usa su propio CLAUDE_CONFIG_DIR (por defecto ~/.claude-personal);
+#     VSCode usa la config por defecto (~/.claude, ~/.claude.json), igual que `claude` en la terminal.
+# Carpeta de config que usa Cursor (debe coincidir con CLAUDE_CONFIG_DIR en los settings de Cursor).
+CURSOR_DIR="${CLAUDE_SWITCH_CURSOR_DIR:-$HOME/.claude-personal}"
+ide_json() { case "$1" in cursor) echo "$CURSOR_DIR/.claude.json" ;; vscode) echo "$HOME/.claude.json" ;; esac; }
+ide_kc() {   # ítem del Keychain donde Claude Code guarda el token
+  case "$1" in
+    cursor) echo "Claude Code-credentials-$(printf %s "$CURSOR_DIR" | shasum -a 256 | cut -c1-8)" ;;
+    vscode) echo "Claude Code-credentials" ;;
+  esac
+}
+ide_store_kc() { [ "$1" = cursor ] && echo claude-switch || echo "claude-switch-$1"; }   # dónde guardamos cada perfil
+ide_name() { [ "$1" = cursor ] && echo Cursor || echo VSCode; }
+# --- App de Claude
+DESK="$HOME/Library/Application Support/Claude"
+DESK_KEYS='["oauth:tokenCache","oauth:tokenCacheV2","lastKnownAccountUuid","lastActiveOrgUuid"]'
+ME="$(id -un)"
+
+mkdir -p "$STORE"; chmod 700 "$STORE"
+die() { echo "Error: $*" >&2; exit 1; }
+uuid_map() { cat "$STORE/uuids.json" 2>/dev/null || echo '{}'; }
+remember_uuid() { # uuid email
+  local m; m=$(uuid_map | jq --arg u "$1" --arg e "$2" '.[$u]=$e'); echo "$m" >"$STORE/uuids.json"
+}
+
+# ---------- IDEs (cursor | vscode) ----------
+ide_email() { jq -r '.oauthAccount.emailAddress // empty' "$(ide_json "$1")" 2>/dev/null; }
+
+ide_save() { # ide [email]
+  local ide="$1" email; email=$(ide_email "$ide"); [ -n "$email" ] || die "$(ide_name "$ide") no tiene sesión iniciada."
+  [ -z "${2:-}" ] || [ "$2" = "$email" ] || die "$(ide_name "$ide") tiene iniciada la cuenta $email, no $2."
+  local secret; secret=$(security find-generic-password -s "$(ide_kc "$ide")" -a "$ME" -w 2>/dev/null) \
+    || die "No encontré el token de $(ide_name "$ide") en el Keychain ($(ide_kc "$ide"))."
+  mkdir -p "$STORE/$email"
+  jq '.oauthAccount' "$(ide_json "$ide")" >"$STORE/$email/$ide-account.json"
+  security add-generic-password -U -s "$(ide_store_kc "$ide")" -a "$email" -w "$secret"
+  remember_uuid "$(jq -r .accountUuid "$STORE/$email/$ide-account.json")" "$email"
+  echo "$(ide_name "$ide"): guardada $email"
+}
+
+ide_write_account() { # ide file-with-oauthAccount|null
+  local f; f=$(ide_json "$1"); local tmp; tmp=$(mktemp)
+  if [ "$2" = null ]; then jq 'del(.oauthAccount)' "$f" >"$tmp"
+  else jq --slurpfile a "$2" '.oauthAccount=$a[0]' "$f" >"$tmp"; fi
+  cat "$tmp" >"$f"; rm -f "$tmp"   # cat > conserva permisos del archivo
+}
+
+ide_use() { # ide email
+  local ide="$1" email="$2"
+  [ -f "$STORE/$email/$ide-account.json" ] || die "No hay perfil de $(ide_name "$ide") para $email."
+  local secret; secret=$(security find-generic-password -s "$(ide_store_kc "$ide")" -a "$email" -w 2>/dev/null) \
+    || die "Falta el token guardado de $email para $(ide_name "$ide")."
+  local cur; cur=$(ide_email "$ide")
+  [ -n "$cur" ] && [ "$cur" != "$email" ] && ide_save "$ide" >/dev/null
+  security add-generic-password -U -s "$(ide_kc "$ide")" -a "$ME" -w "$secret"
+  ide_write_account "$ide" "$STORE/$email/$ide-account.json"
+  echo "$(ide_name "$ide"): ahora $email  →  recargá la ventana (Cmd+Shift+P › Developer: Reload Window)"
+}
+
+ide_new() { # ide
+  local ide="$1"
+  [ -n "$(ide_email "$ide")" ] && ide_save "$ide" >/dev/null
+  security delete-generic-password -s "$(ide_kc "$ide")" -a "$ME" >/dev/null 2>&1 || true
+  ide_write_account "$ide" null
+  echo "$(ide_name "$ide"): sesión quitada (no revocada). Recargá la ventana, iniciá sesión con la otra cuenta y guardala."
+}
+
+# ---------- App de Claude ----------
+desk_uuid() { jq -r '.lastKnownAccountUuid // empty' "$DESK/config.json" 2>/dev/null; }
+desk_email() { local u; u=$(desk_uuid); [ -n "$u" ] && uuid_map | jq -r --arg u "$u" '.[$u] // empty'; }
+desk_running() { pgrep -xq Claude; }
+
+desk_save() { # [email]
+  local email="${1:-$(desk_email)}"
+  [ -n "$email" ] || die "No sé de qué cuenta es la sesión de la app. Pasá el email: claude-switch save desktop <email>"
+  [ -n "$(desk_uuid)" ] || die "La app de Claude no tiene sesión iniciada."
+  local d="$STORE/$email/desktop"; mkdir -p "$d"; chmod 700 "$d"
+  sqlite3 "$DESK/Cookies" ".backup '$d/Cookies'"
+  jq --argjson k "$DESK_KEYS" 'with_entries(select(.key as $x | $k | index($x)))' "$DESK/config.json" >"$d/config-keys.json"
+  chmod 600 "$d"/*
+  remember_uuid "$(desk_uuid)" "$email"
+  echo "App de Claude: guardada $email"
+}
+
+desk_quit() {
+  desk_running || return 0
+  osascript -e 'tell application "Claude" to quit' >/dev/null 2>&1 || true
+  for _ in $(seq 1 40); do desk_running || return 0; sleep 0.5; done
+  die "La app de Claude no se cerró. Cerrala a mano y probá de nuevo."
+}
+
+desk_apply() { # dir-with-profile | "none"
+  local tmp; tmp=$(mktemp)
+  rm -f "$DESK/Cookies-journal"
+  if [ "$1" = none ]; then
+    sqlite3 "$DESK/Cookies" "delete from cookies where host_key like '%claude.ai' or host_key like '%anthropic.com'"
+    jq --argjson k "$DESK_KEYS" 'with_entries(select(.key as $x | $k | index($x) | not))' "$DESK/config.json" >"$tmp"
+  else
+    cp "$1/Cookies" "$DESK/Cookies"
+    jq --argjson k "$DESK_KEYS" --slurpfile s "$1/config-keys.json" \
+      'with_entries(select(.key as $x | $k | index($x) | not)) + $s[0]' "$DESK/config.json" >"$tmp"
+  fi
+  cat "$tmp" >"$DESK/config.json"; rm -f "$tmp"
+}
+
+desk_use() {
+  local email="$1" d="$STORE/$1/desktop"; [ -f "$d/Cookies" ] || die "No hay perfil de la app de Claude para $email."
+  desk_quit
+  local cur; cur=$(desk_email || true)
+  [ -n "$cur" ] && [ "$cur" != "$email" ] && desk_save "$cur" >/dev/null
+  desk_apply "$d"
+  open -a Claude
+  echo "App de Claude: ahora $email"
+}
+
+desk_new() {
+  desk_quit
+  local cur; cur=$(desk_email || true)
+  [ -n "$cur" ] && desk_save "$cur" >/dev/null
+  desk_apply none
+  open -a Claude
+  echo "App de Claude: sesión quitada (no revocada). Iniciá sesión con la otra cuenta y después: Guardar cuenta de la app."
+}
+
+# ---------- comandos ----------
+list() { for p in "$STORE"/*/; do [ -d "$p" ] && basename "$p"; done | grep @ || true; }
+
+status_json() {
+  jq -n --arg c "$(ide_email cursor || true)" --arg v "$(ide_email vscode || true)" --arg d "$(desk_email || true)" --arg u "$(desk_uuid || true)" \
+    --argjson p "$(list | while read -r e; do jq -n --arg e "$e" \
+      --argjson c "$([ -f "$STORE/$e/cursor-account.json" ] && echo true || echo false)" \
+      --argjson v "$([ -f "$STORE/$e/vscode-account.json" ] && echo true || echo false)" \
+      --argjson d "$([ -f "$STORE/$e/desktop/Cookies" ] && echo true || echo false)" \
+      '{email:$e,cursor:$c,vscode:$v,desktop:$d}'; done | jq -s .)" \
+    '{cursor:$c, vscode:$v, desktop:$d, desktopUuid:$u, profiles:$p}'
+}
+
+status() {
+  echo "Cursor:        $(ide_email cursor || true)"
+  echo "VSCode:        $(ide_email vscode || true)"
+  local u e; u=$(desk_uuid || true); e=$(desk_email || true)
+  echo "App de Claude: ${e:-${u:+cuenta sin guardar ($u)}}"
+  echo "Perfiles:"
+  list | while read -r p; do
+    printf '  %s  [%s%s%s]\n' "$p" \
+      "$([ -f "$STORE/$p/cursor-account.json" ] && echo cursor)" \
+      "$([ -f "$STORE/$p/vscode-account.json" ] && echo ' vscode')" \
+      "$([ -f "$STORE/$p/desktop/Cookies" ] && echo ' app')"
+  done
+}
+
+cmd="${1:-status}"; app="${2:-}"; arg="${3:-}"
+case "$cmd:$app" in
+  status:--json) status_json ;;
+  status:*) status ;;
+  list:*)   list ;;
+  save:cursor|save:vscode) ide_save "$app" "$arg" ;;
+  save:desktop) desk_save "$arg" ;;
+  use:cursor|use:vscode) [ -n "$arg" ] || die "Falta el email."; ide_use "$app" "$arg" ;;
+  use:desktop)  [ -n "$arg" ] || die "Falta el email."; desk_use "$arg" ;;
+  new:cursor|new:vscode) ide_new "$app" ;;
+  new:desktop)  desk_new ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
+esac
